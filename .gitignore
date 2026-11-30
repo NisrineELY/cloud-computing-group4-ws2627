@@ -218,3 +218,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Task 3 local integration tools and benchmark data
+implement_task4.py
+benchmark-results/
+backend/scripts/__pycache__/

@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
 
 import pika
 import psycopg
@@ -20,26 +21,36 @@ def save_detection(event: dict) -> None:
     ) as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                INSERT INTO cameras (camera_id, name)
-                VALUES (%s, %s)
-                ON CONFLICT (camera_id) DO NOTHING
+                INSERT INTO cameras (camera_id, name, last_seen_at)
+                VALUES (%s, %s, clock_timestamp())
+                ON CONFLICT (camera_id) DO UPDATE
+                SET last_seen_at = clock_timestamp()
             """, (event["camera_id"], event["camera_id"]))
             cur.execute("""
                 INSERT INTO detections
                   (event_id, camera_id, object_type, confidence,
-                   detected_at, tracking_id, image_path)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                   detected_at, tracking_id, image_path,
+                   received_at, queued_at,
+                   worker_received_at, persisted_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, clock_timestamp())
                 ON CONFLICT (event_id) DO NOTHING
             """, (
                 event["event_id"], event["camera_id"], event["object_type"],
                 event["confidence"], event["detected_at"],
                 event.get("tracking_id"), event.get("image_path"),
+                event.get("received_at"),
+                event.get("queued_at"),
+                event.get("worker_received_at"),
             ))
 
 
 def on_message(channel, method, _properties, body):
     try:
         event = json.loads(body)
+        event["worker_received_at"] = (
+            datetime.now(timezone.utc).isoformat()
+        )
         save_detection(event)
         # Only acknowledge after the database transaction commits.
         channel.basic_ack(delivery_tag=method.delivery_tag)
