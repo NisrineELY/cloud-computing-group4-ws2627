@@ -24,6 +24,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, Response
 from psycopg.rows import dict_row
+from app import broker
 
 
 app = FastAPI(
@@ -85,21 +86,7 @@ def s3_client():
 
 
 def publish_event(event: dict) -> None:
-    credentials = pika.PlainCredentials(
-        os.environ["RABBITMQ_USER"],
-        os.environ["RABBITMQ_PASSWORD"],
-    )
-
-    parameters = pika.ConnectionParameters(
-        host="rabbitmq",
-        credentials=credentials,
-        connection_attempts=3,
-        retry_delay=2,
-        blocked_connection_timeout=10,
-        heartbeat=30,
-    )
-
-    connection = pika.BlockingConnection(parameters)
+    connection = broker.connect()
 
     try:
         channel = connection.channel()

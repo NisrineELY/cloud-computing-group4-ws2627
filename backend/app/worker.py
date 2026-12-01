@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import pika
 import psycopg
+from app import broker
 
 QUEUE = "drone.detections"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -68,14 +69,7 @@ def run():
     while True:
         connection = None
         try:
-            credentials = pika.PlainCredentials(
-                os.environ["RABBITMQ_USER"], os.environ["RABBITMQ_PASSWORD"]
-            )
-            connection = pika.BlockingConnection(pika.ConnectionParameters(
-                host="rabbitmq", credentials=credentials,
-                heartbeat=30, blocked_connection_timeout=10,
-                connection_attempts=5, retry_delay=2,
-            ))
+            connection = broker.connect()
             channel = connection.channel()
             channel.queue_declare(queue=QUEUE, durable=True)
             channel.basic_qos(prefetch_count=1)

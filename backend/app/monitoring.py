@@ -4,6 +4,7 @@ import threading
 import time
 
 import pika
+from app import broker
 import psycopg
 
 from fastapi import (
@@ -38,21 +39,7 @@ def queue_depth():
     connection = None
 
     try:
-        credentials = pika.PlainCredentials(
-            os.environ["RABBITMQ_USER"],
-            os.environ["RABBITMQ_PASSWORD"],
-        )
-
-        connection = pika.BlockingConnection(
-            pika.ConnectionParameters(
-                host="rabbitmq",
-                credentials=credentials,
-                connection_attempts=1,
-                socket_timeout=3,
-                stack_timeout=5,
-                blocked_connection_timeout=3,
-            )
-        )
+        connection = broker.connect()
 
         channel = connection.channel()
 
