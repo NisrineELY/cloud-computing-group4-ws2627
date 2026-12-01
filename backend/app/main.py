@@ -24,6 +24,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, Response
 from psycopg.rows import dict_row
+from app import broker
 
 
 app = FastAPI(
@@ -85,21 +86,7 @@ def s3_client():
 
 
 def publish_event(event: dict) -> None:
-    credentials = pika.PlainCredentials(
-        os.environ["RABBITMQ_USER"],
-        os.environ["RABBITMQ_PASSWORD"],
-    )
-
-    parameters = pika.ConnectionParameters(
-        host="rabbitmq",
-        credentials=credentials,
-        connection_attempts=3,
-        retry_delay=2,
-        blocked_connection_timeout=10,
-        heartbeat=30,
-    )
-
-    connection = pika.BlockingConnection(parameters)
+    connection = broker.connect()
 
     try:
         channel = connection.channel()
@@ -155,6 +142,8 @@ def submit_event(
     tracking_id: str | None = Form(default=None),
     media: UploadFile | None = File(default=None),
 ):
+    received_at = datetime.now(timezone.utc)
+
     try:
         identifier = (
             str(UUID(event_id))
@@ -224,6 +213,8 @@ def submit_event(
         "detected_at": timestamp.isoformat(),
         "tracking_id": tracking_id,
         "image_path": object_key,
+        "received_at": received_at.isoformat(),
+        "queued_at": datetime.now(timezone.utc).isoformat(),
     }
 
     try:
@@ -262,7 +253,11 @@ def list_detections():
                            confidence,
                            detected_at,
                            tracking_id,
-                           image_path
+                           image_path,
+                           received_at,
+                           queued_at,
+                           worker_received_at,
+                           persisted_at
                     FROM detections
                     ORDER BY detected_at DESC
                     LIMIT 50
@@ -348,3 +343,12 @@ def get_media(event_id: str):
             status_code=503,
             detail="Object storage unavailable",
         ) from exc
+
+# Task 3 / Task 4 monitoring integration
+from app.monitoring import install_monitoring
+
+install_monitoring(
+    app=app,
+    open_database=open_database,
+    require_api_key=require_api_key,
+)

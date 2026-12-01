@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: drone-backend-dashboards
+    orgId: 1
+    folder: Cloud Computing Group 4
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards/drone-backend
