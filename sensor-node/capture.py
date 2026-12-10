@@ -4,9 +4,11 @@
 Captures images from all cameras in config.json at the same time:
 - USB webcams (Logitech MX Brio) via OpenCV
 - Raspberry Pi AI Camera (IMX500) via Picamera2
-Every saved image is named <camera>_<timestamp>.jpg and stored in
-<output_dir>/<camera>/. A status line with the real frame rate is
-printed regularly. Stop with Ctrl+C.
+
+Images are stored in <output_dir>/<camera>/<YYYY-MM-DD>/<camera>_<timestamp>.jpg
+(one folder per camera and day). Every event (camera started, image saved,
+camera error) is appended as one JSON line to <events_dir>/<YYYY-MM-DD>.jsonl.
+A status line with the real frame rate is printed regularly. Stop with Ctrl+C.
 """
 import argparse
 import glob
@@ -23,10 +25,26 @@ os.environ.setdefault("LIBCAMERA_LOG_LEVELS", "*:ERROR")  # less log output
 import cv2
 
 stop_event = threading.Event()
+events_lock = threading.Lock()  # all camera threads write to the same event file
 
 
-def timestamp():
-    return datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")[:-3]
+def timestamp(now=None):
+    now = now or datetime.now()
+    return now.strftime("%Y-%m-%d_%H-%M-%S-%f")[:-3]
+
+
+def write_event(events_dir, event_type, camera, now=None, **data):
+    """Append one event as a JSON line to <events_dir>/<YYYY-MM-DD>.jsonl."""
+    now = now or datetime.now()
+    event = {"time": now.isoformat(timespec="milliseconds"),
+             "type": event_type,
+             "camera": camera}
+    event.update(data)
+    path = os.path.join(events_dir, f"{now:%Y-%m-%d}.jsonl")
+    with events_lock:
+        os.makedirs(events_dir, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(event) + "\n")
 
 
 class CameraWorker(threading.Thread):
@@ -41,7 +59,9 @@ class CameraWorker(threading.Thread):
         self.interval = float(settings["interval_s"])
         self.quality = int(settings["jpeg_quality"])
         base_dir = os.path.expanduser(settings["output_dir"])
+        self.root_dir = os.path.dirname(base_dir)  # image paths in events are relative to this
         self.out_dir = os.path.join(base_dir, self.cam_name)
+        self.events_dir = os.path.expanduser(settings["events_dir"])
         self.lock = threading.Lock()
         self.frames = 0   # frames since last status line
         self.saved = 0    # images saved in total
@@ -49,6 +69,13 @@ class CameraWorker(threading.Thread):
 
     def log(self, text):
         print(f"[{self.cam_name}] {text}", flush=True)
+
+    def event(self, event_type, now=None, **data):
+        try:
+            write_event(self.events_dir, event_type, self.cam_name, now, **data)
+        except OSError as exc:
+            self.log(f"could not write event: {exc}")
+            self.count_error()
 
     def count_frame(self):
         with self.lock:
@@ -59,13 +86,25 @@ class CameraWorker(threading.Thread):
             self.errors += 1
 
     def save(self, frame):
-        path = os.path.join(self.out_dir, f"{self.cam_name}_{timestamp()}.jpg")
+        now = datetime.now()
+        stamp = timestamp(now)
+        day_dir = os.path.join(self.out_dir, stamp[:10])
+        os.makedirs(day_dir, exist_ok=True)
+        path = os.path.join(day_dir, f"{self.cam_name}_{stamp}.jpg")
         ok = cv2.imwrite(path, frame, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
         with self.lock:
             if ok:
                 self.saved += 1
             else:
                 self.errors += 1
+        if ok:
+            self.event("image_saved", now,
+                       image=os.path.relpath(path, self.root_dir),
+                       width=int(frame.shape[1]),
+                       height=int(frame.shape[0]),
+                       bytes=os.path.getsize(path))
+        else:
+            self.event("camera_error", now, error=f"could not save {path}")
 
     def take_stats(self):
         with self.lock:
@@ -78,6 +117,7 @@ class CameraWorker(threading.Thread):
             self.capture_loop()
         except Exception as exc:
             self.log(f"ERROR: {exc}")
+            self.event("camera_error", error=str(exc))
 
     def capture_loop(self):
         raise NotImplementedError
@@ -123,6 +163,7 @@ class UsbCamera(CameraWorker):
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = cap.get(cv2.CAP_PROP_FPS)
         self.log(f"{device}: {w}x{h} @ {fps:.0f} fps")
+        self.event("camera_started", device=device, width=w, height=h, fps=round(fps))
 
         def get_frame():
             ok, frame = cap.retrieve()  # decode only frames we save
@@ -159,6 +200,8 @@ class PiCamera(CameraWorker):
         picam2.start()
         self.log(f"camera {index} ({model}): "
                  f"{self.cam['width']}x{self.cam['height']} @ {self.cam['fps']} fps")
+        self.event("camera_started", device=f"camera {index} ({model})",
+                   width=self.cam["width"], height=self.cam["height"], fps=self.cam["fps"])
 
         latest = {}
 

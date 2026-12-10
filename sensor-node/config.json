@@ -1,5 +1,6 @@
 {
-  "output_dir": "~/captures",
+  "output_dir": "/mnt/sensordata/captures",
+  "events_dir": "/mnt/sensordata/events",
   "interval_s": 1.0,
   "jpeg_quality": 90,
   "stats_interval_s": 10,
