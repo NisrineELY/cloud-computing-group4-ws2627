@@ -1,0 +1,35 @@
+{
+  "output_dir": "~/captures",
+  "interval_s": 1.0,
+  "jpeg_quality": 90,
+  "stats_interval_s": 10,
+  "cameras": [
+    {
+      "name": "mxbrio1",
+      "type": "usb",
+      "device": "/dev/v4l/by-path/*xhci-hcd.1-usb-*index0",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "enabled": true
+    },
+    {
+      "name": "mxbrio2",
+      "type": "usb",
+      "device": "/dev/v4l/by-path/*xhci-hcd.0-usb-*index0",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "enabled": true
+    },
+    {
+      "name": "aicam",
+      "type": "picamera",
+      "model": "imx500",
+      "width": 2028,
+      "height": 1520,
+      "fps": 30,
+      "enabled": true
+    }
+  ]
+}

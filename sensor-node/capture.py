@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Sensor node capture program (Task 1).
+
+Captures images from all cameras in config.json at the same time:
+- USB webcams (Logitech MX Brio) via OpenCV
+- Raspberry Pi AI Camera (IMX500) via Picamera2
+Every saved image is named <camera>_<timestamp>.jpg and stored in
+<output_dir>/<camera>/. A status line with the real frame rate is
+printed regularly. Stop with Ctrl+C.
+"""
+import argparse
+import glob
+import json
+import logging
+import os
+import signal
+import threading
+import time
+from datetime import datetime
+
+os.environ.setdefault("LIBCAMERA_LOG_LEVELS", "*:ERROR")  # less log output
+
+import cv2
+
+stop_event = threading.Event()
+
+
+def timestamp():
+    return datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")[:-3]
+
+
+class CameraWorker(threading.Thread):
+    """Base class: one thread per camera."""
+
+    WARMUP_S = 2.0  # do not save images while auto exposure settles
+
+    def __init__(self, cam, settings):
+        super().__init__(daemon=True)
+        self.cam = cam
+        self.cam_name = cam["name"]
+        self.interval = float(settings["interval_s"])
+        self.quality = int(settings["jpeg_quality"])
+        base_dir = os.path.expanduser(settings["output_dir"])
+        self.out_dir = os.path.join(base_dir, self.cam_name)
+        self.lock = threading.Lock()
+        self.frames = 0   # frames since last status line
+        self.saved = 0    # images saved in total
+        self.errors = 0   # errors in total
+
+    def log(self, text):
+        print(f"[{self.cam_name}] {text}", flush=True)
+
+    def count_frame(self):
+        with self.lock:
+            self.frames += 1
+
+    def count_error(self):
+        with self.lock:
+            self.errors += 1
+
+    def save(self, frame):
+        path = os.path.join(self.out_dir, f"{self.cam_name}_{timestamp()}.jpg")
+        ok = cv2.imwrite(path, frame, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+        with self.lock:
+            if ok:
+                self.saved += 1
+            else:
+                self.errors += 1
+
+    def take_stats(self):
+        with self.lock:
+            frames, self.frames = self.frames, 0
+            return frames, self.saved, self.errors
+
+    def run(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        try:
+            self.capture_loop()
+        except Exception as exc:
+            self.log(f"ERROR: {exc}")
+
+    def capture_loop(self):
+        raise NotImplementedError
+
+    def loop(self, read_frame, get_frame):
+        """Read frames continuously, save one every interval_s seconds."""
+        next_save = time.monotonic() + self.WARMUP_S
+        while not stop_event.is_set():
+            if not read_frame():
+                self.count_error()
+                time.sleep(0.1)
+                continue
+            self.count_frame()
+            now = time.monotonic()
+            if now >= next_save:
+                frame = get_frame()
+                if frame is not None:
+                    self.save(frame)
+                next_save += self.interval
+                if next_save < now:
+                    next_save = now + self.interval
+
+
+class UsbCamera(CameraWorker):
+    """USB webcam, found by its fixed USB path (not /dev/videoN)."""
+
+    def capture_loop(self):
+        matches = glob.glob(self.cam["device"])
+        if not matches:
+            raise RuntimeError(f"camera not found ({self.cam['device']})")
+        device = os.path.realpath(matches[0])
+
+        cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            raise RuntimeError(f"could not open {device}")
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cam["width"])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cam["height"])
+        cap.set(cv2.CAP_PROP_FPS, self.cam["fps"])
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        self.log(f"{device}: {w}x{h} @ {fps:.0f} fps")
+
+        def get_frame():
+            ok, frame = cap.retrieve()  # decode only frames we save
+            return frame if ok else None
+
+        try:
+            self.loop(cap.grab, get_frame)
+        finally:
+            cap.release()
+
+
+class PiCamera(CameraWorker):
+    """Raspberry Pi camera (CSI), found by its sensor model."""
+
+    def capture_loop(self):
+        from picamera2 import Picamera2
+        Picamera2.set_logging(logging.ERROR)
+
+        model = self.cam.get("model", "imx500").lower()
+        index = None
+        for i, info in enumerate(Picamera2.global_camera_info()):
+            if model in info.get("Model", "").lower():
+                index = i
+                break
+        if index is None:
+            raise RuntimeError(f"camera not found (model {model})")
+
+        picam2 = Picamera2(index)
+        config = picam2.create_video_configuration(
+            main={"size": (self.cam["width"], self.cam["height"]), "format": "RGB888"},
+            controls={"FrameRate": self.cam["fps"]},
+        )
+        picam2.configure(config)
+        picam2.start()
+        self.log(f"camera {index} ({model}): "
+                 f"{self.cam['width']}x{self.cam['height']} @ {self.cam['fps']} fps")
+
+        latest = {}
+
+        def read_frame():
+            latest["frame"] = picam2.capture_array()
+            return latest["frame"] is not None
+
+        try:
+            self.loop(read_frame, lambda: latest.get("frame"))
+        finally:
+            picam2.stop()
+            picam2.close()
+
+
+CAMERA_TYPES = {"usb": UsbCamera, "picamera": PiCamera}
+
+
+def main():
+    default_config = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+    parser = argparse.ArgumentParser(description="Sensor node capture program")
+    parser.add_argument("--config", default=default_config, help="path to config.json")
+    args = parser.parse_args()
+
+    with open(args.config) as f:
+        settings = json.load(f)
+
+    workers = []
+    for cam in settings["cameras"]:
+        if not cam.get("enabled", True):
+            print(f"[{cam['name']}] disabled in config")
+            continue
+        worker = CAMERA_TYPES[cam["type"]](cam, settings)
+        worker.start()
+        workers.append(worker)
+
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    print("Capture running. Stop with Ctrl+C.", flush=True)
+
+    last = time.monotonic()
+    try:
+        while not stop_event.is_set() and any(w.is_alive() for w in workers):
+            stop_event.wait(settings.get("stats_interval_s", 10))
+            now = time.monotonic()
+            elapsed, last = now - last, now
+            parts = []
+            for w in workers:
+                frames, saved, errors = w.take_stats()
+                state = "" if w.is_alive() else " STOPPED"
+                parts.append(f"{w.cam_name}: {frames / elapsed:4.1f} fps, "
+                             f"{saved} saved, {errors} err{state}")
+            print(f"{datetime.now():%H:%M:%S} | " + " | ".join(parts), flush=True)
+    except KeyboardInterrupt:
+        pass
+
+    stop_event.set()
+    for w in workers:
+        w.join(timeout=5)
+    print("Capture stopped.")
+
+
+if __name__ == "__main__":
+    main()
