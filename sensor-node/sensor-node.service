@@ -1,0 +1,16 @@
+[Unit]
+Description=Sensor node capture program (Task 1, group 4)
+# Start only when the flash drive is mounted, so images never go to the SD card
+RequiresMountsFor=/mnt/sensordata
+
+[Service]
+Type=simple
+User=group4
+WorkingDirectory=/home/group4/cloud-computing-group4-ws2627/sensor-node
+ExecStart=/usr/bin/python3 -u /home/group4/cloud-computing-group4-ws2627/sensor-node/capture.py
+# Restart the program 10 s after it stopped or crashed
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
