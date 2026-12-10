@@ -7,7 +7,11 @@ Captures images from all cameras in config.json at the same time:
 
 Images are stored in <output_dir>/<camera>/<YYYY-MM-DD>/<camera>_<timestamp>.jpg
 (one folder per camera and day). Every event (camera started, image saved,
-camera error) is appended as one JSON line to <events_dir>/<YYYY-MM-DD>.jsonl.
+camera error, images deleted) is appended as one JSON line to
+<events_dir>/<YYYY-MM-DD>.jsonl.
+A cleanup thread deletes the oldest images when free space drops below
+min_free_gb (until target_free_gb is free again) and deletes event files
+older than keep_events_days.
 A status line with the real frame rate is printed regularly. Stop with Ctrl+C.
 """
 import argparse
@@ -15,10 +19,11 @@ import glob
 import json
 import logging
 import os
+import shutil
 import signal
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 os.environ.setdefault("LIBCAMERA_LOG_LEVELS", "*:ERROR")  # less log output
 
@@ -218,6 +223,94 @@ class PiCamera(CameraWorker):
 
 CAMERA_TYPES = {"usb": UsbCamera, "picamera": PiCamera}
 
+GB = 1e9  # 1 GB = 1,000,000,000 bytes
+
+
+class Cleaner(threading.Thread):
+    """Deletes the oldest images when the disk gets full and old event files."""
+
+    CHECK_EVERY = 20  # check free space again after this many deleted images
+
+    def __init__(self, settings):
+        super().__init__(daemon=True)
+        self.images_dir = os.path.expanduser(settings["output_dir"])
+        self.events_dir = os.path.expanduser(settings["events_dir"])
+        self.min_free = float(settings.get("min_free_gb", 10)) * GB
+        self.target_free = float(settings.get("target_free_gb", 15)) * GB
+        self.keep_events_days = int(settings.get("keep_events_days", 30))
+        self.interval = float(settings.get("cleanup_interval_s", 60))
+
+    def log(self, text):
+        print(f"[cleanup] {text}", flush=True)
+
+    def free_bytes(self):
+        return shutil.disk_usage(self.images_dir).free
+
+    def run(self):
+        self.log(f"keeps at least {self.min_free / GB:g} GB free "
+                 f"(deletes oldest images until {self.target_free / GB:g} GB are free), "
+                 f"keeps events for {self.keep_events_days} days")
+        while not stop_event.is_set():
+            try:
+                self.clean_images()
+                self.clean_events()
+            except Exception as exc:
+                self.log(f"ERROR: {exc}")
+            stop_event.wait(self.interval)
+
+    def day_folders(self):
+        """All image folders as (day, path), e.g. ("2026-12-10", ".../aicam/2026-12-10")."""
+        folders = []
+        if not os.path.isdir(self.images_dir):
+            return folders
+        for cam in os.scandir(self.images_dir):
+            if cam.is_dir():
+                for day in os.scandir(cam.path):
+                    if day.is_dir():
+                        folders.append((day.name, day.path))
+        return folders
+
+    def clean_images(self):
+        if self.free_bytes() >= self.min_free:
+            return
+        deleted = 0
+        folders = self.day_folders()
+        for day in sorted({d for d, _ in folders}):  # oldest day first
+            paths = [p for d, p in folders if d == day]
+            files = [e.path for p in paths for e in os.scandir(p) if e.is_file()]
+            # file name = <camera>_<timestamp>.jpg -> sort by timestamp, oldest first
+            files.sort(key=lambda f: os.path.basename(f).split("_", 1)[-1])
+            done = False
+            for i, f in enumerate(files):
+                if i % self.CHECK_EVERY == 0 and self.free_bytes() >= self.target_free:
+                    done = True
+                    break
+                try:
+                    os.remove(f)
+                    deleted += 1
+                except FileNotFoundError:
+                    pass
+            for p in paths:  # remove day folders that are now empty
+                try:
+                    os.rmdir(p)
+                except OSError:
+                    pass
+            if done or self.free_bytes() >= self.target_free:
+                break
+        free_gb = round(self.free_bytes() / GB, 2)
+        self.log(f"deleted {deleted} old images, {free_gb} GB free now")
+        write_event(self.events_dir, "images_deleted", "sensor-node",
+                    count=deleted, free_gb=free_gb)
+
+    def clean_events(self):
+        if not os.path.isdir(self.events_dir):
+            return
+        cutoff = (datetime.now() - timedelta(days=self.keep_events_days)).strftime("%Y-%m-%d")
+        for e in os.scandir(self.events_dir):
+            if e.name.endswith(".jsonl") and e.name[:10] < cutoff:
+                os.remove(e.path)
+                self.log(f"deleted old event file {e.name}")
+
 
 def main():
     default_config = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -236,6 +329,8 @@ def main():
         worker = CAMERA_TYPES[cam["type"]](cam, settings)
         worker.start()
         workers.append(worker)
+
+    Cleaner(settings).start()
 
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     print("Capture running. Stop with Ctrl+C.", flush=True)

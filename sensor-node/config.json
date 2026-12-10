@@ -1,6 +1,10 @@
 {
   "output_dir": "/mnt/sensordata/captures",
   "events_dir": "/mnt/sensordata/events",
+  "min_free_gb": 10,
+  "target_free_gb": 15,
+  "keep_events_days": 30,
+  "cleanup_interval_s": 60,
   "interval_s": 1.0,
   "jpeg_quality": 90,
   "stats_interval_s": 10,
