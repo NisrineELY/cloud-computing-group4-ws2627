@@ -19,8 +19,13 @@ Later: tracking camera on the mount, closed-loop visual tracking, optional ping-
 - Firmware: Raspberry Pi Pico 2 W, Arduino IDE with the Earle Philhower Pico core, Servo library.
 - Servos: 2x Miuzei MS18 micro servo 9g. Pins: pan GP14, tilt GP15, laser/LED GP16.
 - Serial protocol: see docs/serial-protocol.md. Simulator + self-test: pi/task6_cli.py.
-- Controller: Python 3 on Raspberry Pi 5 (pyserial; MQTT later via the Task 3 broker).
-- Overview cameras: Logitech office webcams (likely Brio 500), fixed, not moving.
+- Controller: Python 3 on Raspberry Pi 5 (pyserial, numpy, opencv). Library: pi/pantilt.py.
+- Camera model + laser calibration: pi/camera_model.py, pi/camera.py, pi/calibrate_camera.py
+  (docs/camera-calibration.md). Every tool has --sim; run `python -m unittest discover tests` in pi/.
+- Directions everywhere: az 0 = ahead, + = right; el 0 = horizontal, 90 = up (firmware AIM).
+- Overview cameras (Task 1): 2x Logitech MX Brio, 1920x1080 MJPG over USB 2.0, on the Pi 5.
+- Backend (Task 3): REST POST /events + RabbitMQ on the Pi cluster. Task 2 -> Task 6 interface:
+  docs/interface-task2-task6.md.
 
 ## Hard safety rules (never remove or weaken)
 - Tilt is hard-limited to >= 78 (servo angle): lower values crash the tilt servo into the pan
