@@ -1,0 +1,12 @@
+# task6 local and build files
+config/local.yaml
+.pio/
+build/
+__pycache__/
+*.pyc
+.venv/
+
+# simulator runs are not real measurements
+config/camera_*_sim.json
+docs/measurements/*_sim_*
+docs/test-logs/selftest-sim-*

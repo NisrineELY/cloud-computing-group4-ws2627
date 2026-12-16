@@ -1,0 +1,28 @@
+# task6 example configuration (reference). Copy to config/local.yaml (git-ignored) and adapt.
+#
+# The mount limits below are documentation only: the source of truth is the firmware
+# (firmware/task6_pan_tilt/task6_pan_tilt.ino), calibrated on 2026-11-27, see docs/calibration.md.
+
+serial:
+  port: COM3              # Windows example; on the Pi 5 e.g. /dev/ttyACM0
+  baudrate: 115200
+
+camera:
+  name: mxbrio1           # calibration is stored in config/camera_<name>.json
+  device: 0               # Windows: index; Pi 5: /dev/v4l/by-path/...-video-index0
+  width: 1920
+  height: 1080
+
+mount:                    # servo angles (firmware constants)
+  pan:
+    min_deg: 5
+    max_deg: 175
+    ahead_deg: 103        # azimuth 0, aligned with the kit's base plate
+  tilt:
+    min_deg: 78           # straight up (elevation 90). HARD LIMIT: lower = servos collide
+    max_deg: 165          # horizontal (elevation 0)
+  park: { pan: 103, tilt: 78 }
+
+laser:
+  on_at_boot: false
+  watchdog_ms: 5000       # laser off and park if no command for this long
