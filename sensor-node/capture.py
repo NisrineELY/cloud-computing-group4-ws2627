@@ -163,6 +163,10 @@ class UsbCamera(CameraWorker):
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cam["height"])
         cap.set(cv2.CAP_PROP_FPS, self.cam["fps"])
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        focus = self.cam.get("focus")
+        if focus is not None:  # fixed focus instead of autofocus (0 = far away)
+            cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+            cap.set(cv2.CAP_PROP_FOCUS, focus)
 
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))

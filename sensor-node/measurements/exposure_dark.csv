@@ -1,0 +1,13 @@
+light,camera,setting,used_exposure_ms,gain,real_fps,brightness,overexposed_percent
+dark,mxbrio1,auto,62.5,,20.0,30,0.0
+dark,mxbrio1,0.5 ms,0.5,,30.0,16,0.0
+dark,mxbrio1,2 ms,2.0,,30.0,16,0.0
+dark,mxbrio1,10 ms,10.0,,30.0,16,0.0
+dark,mxbrio1,30 ms,30.0,,24.0,16,0.0
+dark,mxbrio1,100 ms,100.0,,17.1,16,0.0
+dark,aicam,auto,33.0,16.0,30.0,7,0.1
+dark,aicam,0.5 ms,0.5,1.0,30.0,0,0.0
+dark,aicam,2 ms,2.0,1.0,30.0,0,0.0
+dark,aicam,10 ms,10.0,1.0,30.0,0,0.0
+dark,aicam,30 ms,30.0,1.0,30.0,0,0.0
+dark,aicam,100 ms,100.0,1.0,9.9,1,0.0

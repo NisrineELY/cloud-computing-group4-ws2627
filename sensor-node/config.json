@@ -12,6 +12,7 @@
     {
       "name": "mxbrio1",
       "type": "usb",
+      "focus": 0,
       "device": "/dev/v4l/by-path/*xhci-hcd.1-usb-*index0",
       "width": 1920,
       "height": 1080,
@@ -21,6 +22,7 @@
     {
       "name": "mxbrio2",
       "type": "usb",
+      "focus": 0,
       "device": "/dev/v4l/by-path/*xhci-hcd.0-usb-*index0",
       "width": 1920,
       "height": 1080,

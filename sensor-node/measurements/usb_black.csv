@@ -1,0 +1,5 @@
+setup,same_controller,format,width,height,webcams_active,webcam,fps,mbit_s,error
+black,True,MJPG,1920,1080,2,1,30.0,10,
+black,True,MJPG,1920,1080,2,2,30.1,10,
+black,True,YUYV,848,480,2,1,29.3,191,
+black,True,YUYV,848,480,2,2,29.3,191,
