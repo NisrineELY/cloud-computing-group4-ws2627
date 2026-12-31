@@ -1,0 +1,117 @@
+--- a/sensor-node/capture.py
++++ b/sensor-node/capture.py
+@@ -55,6 +55,10 @@
+ class CameraWorker(threading.Thread):
+     """Base class: one thread per camera."""
+ 
++    detector = None       # Task 2 DroneDetector, set in main() if detection is on
++    detect_interval = 0.2  # hand a frame to the detector every 0.2 s (5 fps)
++    rgb_frames = False     # True for Picamera2 (RGB), the detector wants BGR
++
+     WARMUP_S = 2.0  # do not save images while auto exposure settles
+ 
+     def __init__(self, cam, settings):
+@@ -130,6 +134,7 @@
+     def loop(self, read_frame, get_frame):
+         """Read frames continuously, save one every interval_s seconds."""
+         next_save = time.monotonic() + self.WARMUP_S
++        next_detect = next_save
+         while not stop_event.is_set():
+             if not read_frame():
+                 self.count_error()
+@@ -137,8 +142,16 @@
+                 continue
+             self.count_frame()
+             now = time.monotonic()
++            frame = None
++            if self.detector is not None and now >= next_detect:
++                frame = get_frame()  # decode once, use for detection and saving
++                if frame is not None:
++                    self.detector.submit(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
++                                         if self.rgb_frames else frame)
++                next_detect = now + self.detect_interval
+             if now >= next_save:
+-                frame = get_frame()
++                if frame is None:
++                    frame = get_frame()
+                 if frame is not None:
+                     self.save(frame)
+                 next_save += self.interval
+@@ -213,6 +226,7 @@
+                    width=self.cam["width"], height=self.cam["height"], fps=self.cam["fps"])
+ 
+         latest = {}
++        self.rgb_frames = True
+ 
+         def read_frame():
+             latest["frame"] = picam2.capture_array()
+@@ -316,6 +330,42 @@
+                 self.log(f"deleted old event file {e.name}")
+ 
+ 
++def setup_detection(settings):
++    """Task 2: start one drone detector per camera listed in settings["detection"].
++
++    Optional: without a "detection" section (or with "enabled": false) capture
++    works exactly as before. All detectors share one YOLO model.
++    """
++    det = settings.get("detection")
++    if not det or not det.get("enabled", False):
++        return {}
++    here = os.path.dirname(os.path.abspath(__file__))
++    task2_dir = os.path.normpath(os.path.join(here, det.get("task2_dir", "../task2_detection")))
++    import sys
++    sys.path.insert(0, task2_dir)
++    from detector import DroneDetector, load_model
++
++    model = load_model(os.path.join(task2_dir, det.get("model", "v2_best.pt")))
++    model_lock = threading.Lock()
++    events_dir = os.path.expanduser(settings["events_dir"])
++
++    def make_callback(name):
++        def on_event(event, jpg):  # drone events also go into the Task 1 event log
++            write_event(events_dir, "detection", name, **event)
++        return on_event
++
++    detectors = {}
++    for name in det.get("cameras", []):
++        d = DroneDetector(name, model, model_lock,
++                          api_url=det.get("api_url"), send=det.get("send", True),
++                          log_path=os.path.join(events_dir, "detections.csv"),
++                          on_event=make_callback(name))
++        d.start()
++        detectors[name] = d
++        print(f"[{name}] drone detection on", flush=True)
++    return detectors
++
++
+ def main():
+     default_config = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+     parser = argparse.ArgumentParser(description="Sensor node capture program")
+@@ -325,12 +375,17 @@
+     with open(args.config) as f:
+         settings = json.load(f)
+ 
++    detectors = setup_detection(settings)
++
+     workers = []
+     for cam in settings["cameras"]:
+         if not cam.get("enabled", True):
+             print(f"[{cam['name']}] disabled in config")
+             continue
+         worker = CAMERA_TYPES[cam["type"]](cam, settings)
++        if cam["name"] in detectors:
++            worker.detector = detectors[cam["name"]]
++            worker.detect_interval = 1.0 / settings["detection"].get("detect_fps", 5)
+         worker.start()
+         workers.append(worker)
+ 
+@@ -358,6 +413,8 @@
+     stop_event.set()
+     for w in workers:
+         w.join(timeout=5)
++    for d in detectors.values():
++        d.stop()
+     print("Capture stopped.")
+ 
+ 
