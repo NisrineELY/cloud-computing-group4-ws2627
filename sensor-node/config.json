@@ -8,6 +8,13 @@
   "interval_s": 1.0,
   "jpeg_quality": 90,
   "stats_interval_s": 10,
+  "stream": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 8090,
+    "fps": 10,
+    "jpeg_quality": 90
+  },
   "cameras": [
     {
       "name": "mxbrio1",

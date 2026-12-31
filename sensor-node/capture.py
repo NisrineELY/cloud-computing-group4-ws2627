@@ -12,6 +12,9 @@ camera error, images deleted) is appended as one JSON line to
 A cleanup thread deletes the oldest images when free space drops below
 min_free_gb (until target_free_gb is free again) and deletes event files
 older than keep_events_days.
+If "stream" is enabled in config.json, the live images are also offered to other
+programs on this Pi (e.g. the drone detection, Task 2) as an MJPEG stream:
+http://<host>:<port>/<camera>, for example http://127.0.0.1:8090/mxbrio1
 A status line with the real frame rate is printed regularly. Stop with Ctrl+C.
 """
 import argparse
@@ -21,9 +24,11 @@ import logging
 import os
 import shutil
 import signal
+import socket
 import threading
 import time
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ.setdefault("LIBCAMERA_LOG_LEVELS", "*:ERROR")  # less log output
 
@@ -72,6 +77,14 @@ class CameraWorker(threading.Thread):
         self.saved = 0    # images saved in total
         self.errors = 0   # errors in total
 
+        stream = settings.get("stream", {})
+        self.stream_interval = 1.0 / float(stream.get("fps", 10))
+        self.stream_quality = int(stream.get("jpeg_quality", 90))
+        self.stream_cond = threading.Condition()  # protects the 3 values below
+        self.stream_clients = 0
+        self.stream_jpeg = None
+        self.stream_seq = 0
+
     def log(self, text):
         print(f"[{self.cam_name}] {text}", flush=True)
 
@@ -111,6 +124,18 @@ class CameraWorker(threading.Thread):
         else:
             self.event("camera_error", now, error=f"could not save {path}")
 
+    def publish(self, frame):
+        """Hand the newest image to the connected stream clients."""
+        ok, jpeg = cv2.imencode(".jpg", frame,
+                                [cv2.IMWRITE_JPEG_QUALITY, self.stream_quality])
+        if not ok:
+            self.count_error()
+            return
+        with self.stream_cond:
+            self.stream_jpeg = jpeg.tobytes()
+            self.stream_seq += 1
+            self.stream_cond.notify_all()
+
     def take_stats(self):
         with self.lock:
             frames, self.frames = self.frames, 0
@@ -128,8 +153,9 @@ class CameraWorker(threading.Thread):
         raise NotImplementedError
 
     def loop(self, read_frame, get_frame):
-        """Read frames continuously, save one every interval_s seconds."""
-        next_save = time.monotonic() + self.WARMUP_S
+        """Read frames continuously, save one every interval_s seconds and
+        hand images to the stream (only while a client is connected)."""
+        next_save = next_stream = time.monotonic() + self.WARMUP_S
         while not stop_event.is_set():
             if not read_frame():
                 self.count_error()
@@ -137,8 +163,18 @@ class CameraWorker(threading.Thread):
                 continue
             self.count_frame()
             now = time.monotonic()
-            if now >= next_save:
-                frame = get_frame()
+            save_now = now >= next_save
+            stream_now = self.stream_clients > 0 and now >= next_stream
+            if not (save_now or stream_now):
+                continue
+            frame = get_frame()
+            if stream_now:
+                if frame is not None:
+                    self.publish(frame)
+                next_stream += self.stream_interval
+                if next_stream < now:
+                    next_stream = now + self.stream_interval
+            if save_now:
                 if frame is not None:
                     self.save(frame)
                 next_save += self.interval
@@ -223,6 +259,67 @@ class PiCamera(CameraWorker):
         finally:
             picam2.stop()
             picam2.close()
+
+
+class StreamHandler(BaseHTTPRequestHandler):
+    """Sends the live images of one camera as an MJPEG stream."""
+
+    timeout = 10  # drop a client that does not read any more
+
+    def do_GET(self):
+        worker = self.server.workers.get(self.path.strip("/"))
+        if worker is None:
+            self.send_error(404, "unknown camera")
+            return
+        # small send buffer: a slow client skips images instead of falling behind
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        with worker.stream_cond:
+            worker.stream_clients += 1
+            seq = worker.stream_seq
+        worker.log("stream client connected")
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            while not stop_event.is_set() and worker.is_alive():
+                with worker.stream_cond:
+                    worker.stream_cond.wait_for(lambda: worker.stream_seq != seq, timeout=1)
+                    if worker.stream_seq == seq:
+                        continue
+                    seq, jpeg = worker.stream_seq, worker.stream_jpeg
+                self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
+                                 + f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
+                                 + jpeg + b"\r\n")
+        except OSError:
+            pass  # client closed the connection
+        finally:
+            with worker.stream_cond:
+                worker.stream_clients -= 1
+            worker.log("stream client disconnected")
+
+    def log_message(self, *args):
+        pass  # no line per request
+
+
+class StreamServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def start_stream(settings, workers):
+    stream = settings.get("stream", {})
+    if not stream.get("enabled", False):
+        return
+    host, port = stream.get("host", "127.0.0.1"), int(stream.get("port", 8090))
+    try:
+        server = StreamServer((host, port), StreamHandler)
+    except OSError as exc:  # saving images must go on without the stream
+        print(f"[stream] ERROR: could not start on port {port}: {exc}", flush=True)
+        return
+    server.workers = {w.cam_name: w for w in workers}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for name in server.workers:
+        print(f"[stream] http://{host}:{port}/{name}", flush=True)
 
 
 CAMERA_TYPES = {"usb": UsbCamera, "picamera": PiCamera}
@@ -335,6 +432,7 @@ def main():
         workers.append(worker)
 
     Cleaner(settings).start()
+    start_stream(settings, workers)
 
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     print("Capture running. Stop with Ctrl+C.", flush=True)
