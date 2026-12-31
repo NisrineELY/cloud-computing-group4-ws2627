@@ -219,7 +219,7 @@ airplane 5.
 **Planned fixes:** a better model (v2, see below) and deciding the class over a
 longer window (e.g. 15 frames) before an event is sent.
 
-## Model v2 (in progress)
+## Model v2 (v1 data + Anti-UAV)
 
 To fix the drone-vs-bird confusion, v2 adds drones seen from the ground against
 the sky:
@@ -240,8 +240,101 @@ because our cameras are RGB webcams.
 | valid | 2,147 |
 | test | 1,270 |
 
-Training: YOLOv8n, 25 epochs, image size 640, Tesla T4 (Colab).
-*Results and comparison with v1 will be added after training.*
+Training: YOLOv8n (pretrained on COCO), 25 epochs, image size 640, batch 16,
+Tesla T4 (Colab), 1.2 hours. Weights in Google Drive
+(`drone_runs/v2-antiuav/weights/best.pt`, 6.5 MB), **not in Git**.
+
+### Validation results v2 (2,147 images)
+
+| Class | Precision | Recall | mAP50 | mAP50-95 |
+|---|---|---|---|---|
+| **all** | 0.904 | 0.861 | **0.913** | 0.616 |
+| drone | 0.954 | 0.885 | 0.920 | 0.527 |
+| airplane | 0.932 | 0.929 | 0.955 | 0.779 |
+| helicopter | 0.909 | 0.910 | 0.942 | 0.628 |
+| bird | 0.822 | 0.721 | 0.835 | 0.528 |
+
+These numbers are **not directly comparable with v1**: the v2 validation set
+also contains the very small Anti-UAV drones, which are much harder. The
+evaluation on the v2 test set is still to be done.
+
+### v1 vs v2 on the test video (full frame, no pipeline)
+
+Most confident detection per frame, 256 frames:
+
+| Model | drone | helicopter | airplane | bird |
+|---|---|---|---|---|
+| v1 | **0** (0 %) | 173 | 67 | 16 |
+| v2 | **109** (43 %) | 129 | 18 | 0 |
+
+Adding drones seen from the ground against the sky (Anti-UAV) is the main
+reason the model now recognizes the drone in the video. The remaining confusion
+is with **helicopter**: a quadcopter seen from below with its arms and rotors
+looks similar to a small helicopter.
+
+### Object size: crop vs. fixed window
+
+| Setup | drone | bird | helicopter | airplane |
+|---|---|---|---|---|
+| v2 + tight crop (enlarged to 640 px) | 28 % | 71 % | 0 % | 1 % |
+| v2 + **640×640 window at native resolution** | **52 %** | 2 % | 33 % | 13 % |
+
+With a tight crop, YOLO enlarges the region to 640 px, so the drone suddenly
+looks large. v2 learned drones as small objects, and large dark shapes in the
+sky are mostly birds in the training data. A fixed 640×640 window around the
+motion centre, without resizing, keeps the object at the same scale as in
+training. **Object size at inference time must match the training data.**
+
+## Detection pipeline (`task2_detection/drone_pipeline.py`)
+
+The final pipeline runs as one Python script. It was tested on a Windows laptop
+(CPU) with the test video and sends real events to the backend over Tailscale.
+
+### How it works
+
+1. **Motion detection** (MOG2 background subtraction on the half-size frame,
+   opening 3×3, dilation 25×25, regions ≥ 1,500 px)
+2. **640×640 window** around the centre of each moving region, at native
+   resolution (no resizing)
+3. **YOLO v2** on the window (confidence ≥ 0.25)
+4. **Confirmation:** an object is confirmed if it was found in at least
+   **3 of the last 5 frames**
+5. **Class per track:** the class is the majority vote over **all frames since
+   the object appeared** (track voting), not only over the last few frames
+6. **Event:** when at least 10 of the last 15 frames contain the object, an
+   event is sent to `POST /events` with a crop of the object as `media` and a
+   `tracking_id` for the track. A cooldown of 5 seconds prevents one flight from
+   creating hundreds of events.
+
+### Run it
+
+Put `drone_pipeline.py`, the model `v2_best.pt` and the video `test_drone.mp4`
+in one folder (model and video are not in Git). Then:
+
+```powershell
+$env:DRONE_API_KEY = "<api key from Task 3>"   # never commit the key
+python drone_pipeline.py
+```
+
+Settings are at the top of the script: `SOURCE` (`"test_drone.mp4"` or `0` for
+the webcam), `CAMERA_ID`, `API_URL`, `SEND_EVENTS` (set to `False` to only print
+events). Requirements: `ultralytics`, `opencv-python`, `requests`.
+
+### Results on the test video
+
+| Version | Confirmed frames as "drone" | Events with class "drone" |
+|---|---|---|
+| v1 + crop + 5-frame class | 124 of 254 (49 %) | 0 of 2 (both "bird") |
+| v2 + 640 window + 15-frame class | 149 of 254 (59 %) | 1 of 2 (second "helicopter") |
+| **v2 + 640 window + track voting** | **254 of 254** | **2 of 2** |
+
+Both events were accepted by the backend (`202 accepted`), stored with their
+image in the object storage (`detections/<event_id>.jpg`) and shown on the
+backend dashboard.
+
+**Caveats:** this is one handheld video with one drone type. With track voting,
+a wrong class at the start of a track can stay for a while. More test videos
+and own recordings with the project cameras are needed for reliable numbers.
 
 ## Target hardware
 
@@ -273,20 +366,30 @@ The backend (`backend/app/main.py`) accepts detections at `POST /events`
 | `tracking_id` | text (optional) | ID of the confirmed track |
 | `media` | file (optional) | image of the detection |
 
-The API key is sent in the `X-API-Key` header. It is set on the server as an
-environment variable and is not stored in Git. In `backend/compose.yaml` the
-API listens on port 8000, bound to `127.0.0.1` on the Pi 4, so it is only
-reachable from the Pi 4 itself (for tests: SSH tunnel).
+The API key is sent in the `X-API-Key` header. It is given out by Task 3
+privately and is not stored in Git.
 
-The pipeline prototype already creates events with these fields, plus a `bbox`
-field (`[x, y, width, height]` in pixels of the full frame).
+**Network access:** the API runs on the Docker Swarm of the cluster and is
+reachable over **Tailscale** (the sensor node / laptop must be in the team's
+Tailscale network):
+
+| Use | Address |
+|---|---|
+| Final setup (HTTPS) | `https://100.113.207.91:8443` (trust the CA certificate `swarm/tls/ca.crt` from the repo) |
+| Quick tests (HTTP) | `http://100.113.207.91:8000` |
+| Health check | `GET /health` → `{"status":"running"}` |
+| Dashboard | `/dashboard` (needs the API key) |
+
+Tested on 31.12.2026: test events with and without an image were accepted
+(`202`), and the image was stored under `detections/<event_id>.jpg`.
 
 **Open points:**
 
-- The backend event has no bounding box yet. Task 6 (pan-tilt) needs the box
-  position to compute pan/tilt angles. To be agreed with Harsh (Task 3) and
-  Tomer (Task 6).
-- How the Pi 5 sensor node reaches the API in the final setup (port binding).
+- The backend event has no bounding box yet. The pipeline already computes it
+  (`[x, y, width, height]` in pixels of the full frame) and prints it. Task 6
+  (pan-tilt) needs it to compute pan/tilt angles. To be agreed with Harsh
+  (Task 3) and Tomer (Task 6).
+- Switch the pipeline from the HTTP test address to HTTPS (port 8443).
 
 ## Next steps
 
@@ -294,10 +397,13 @@ field (`[x, y, width, height]` in pixels of the full frame).
 - [x] Evaluate v1 on the test set (metrics + confusion matrix)
 - [x] Pipeline prototype in Colab: motion detection, crop, 3-of-5 confirmation,
       events
-- [ ] Train v2 (v1 data + Anti-UAV) and compare with v1 (test set + test video)
-- [ ] Decide the event class over a longer window
+- [x] Train v2 (v1 data + Anti-UAV) and compare with v1 on the test video
+- [x] Fixed 640×640 window and class per track (track voting)
+- [x] Pipeline as a script, sending events with images to the backend
+- [ ] Evaluate v2 on the test set (precision, recall, F1, confusion matrix)
 - [ ] Record own images with the MX Brio cameras (settings from Task 1)
 - [ ] Train v3 with own images
-- [ ] Deploy to Raspberry Pi 5 + AI HAT+ (Hailo-8)
+- [ ] Run the pipeline on the Raspberry Pi 5 with the webcam
 - [ ] Measure false alarms per observation hour and FPS on the Pi
-- [ ] Send events to the backend (API key, network access, bbox field)
+- [ ] Optional: run the model on the AI HAT+ (Hailo-8)
+- [ ] Add the bbox field to the backend event (Task 3 + Task 6), switch to HTTPS
