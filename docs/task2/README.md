@@ -255,8 +255,45 @@ Tesla T4 (Colab), 1.2 hours. Weights in Google Drive
 | bird | 0.822 | 0.721 | 0.835 | 0.528 |
 
 These numbers are **not directly comparable with v1**: the v2 validation set
-also contains the very small Anti-UAV drones, which are much harder. The
-evaluation on the v2 test set is still to be done.
+also contains the very small Anti-UAV drones, which are much harder.
+
+### v1 vs v2 on the same test set (1,270 images, confidence ≥ 0.25)
+
+Both models were evaluated on the v2 test set (970 images from the v1 test set +
+300 Anti-UAV test images). Neither model saw these images during training.
+
+| Class | P v1 | R v1 | F1 v1 | P v2 | R v2 | **F1 v2** |
+|---|---|---|---|---|---|---|
+| drone | 0.934 | 0.710 | 0.807 | 0.948 | **0.906** | **0.926** |
+| airplane | 0.800 | 0.905 | 0.849 | 0.873 | 0.892 | 0.882 |
+| helicopter | 0.848 | 0.833 | 0.841 | 0.903 | 0.855 | 0.878 |
+| bird | 0.894 | 0.815 | 0.853 | 0.886 | 0.815 | 0.849 |
+| **all** | 0.869 | 0.816 | 0.842 | 0.903 | 0.867 | **0.884** |
+
+**Drone recall rose from 0.71 to 0.91** (v1 missed most of the tiny Anti-UAV
+drones) while precision stayed high. Bird did not change, because Anti-UAV
+contains no birds; own recordings of birds against the sky are planned for v3.
+
+**Confusion matrix v2 (test set):**
+
+| Predicted ↓ / True → | airplane | bird | drone | helicopter | background |
+|---|---|---|---|---|---|
+| **airplane** | **181** | 6 | 2 | 3 | 26 |
+| **bird** | 3 | **182** | 0 | 0 | 36 |
+| **drone** | 1 | 2 | **858** | 0 | 97 |
+| **helicopter** | 1 | 0 | 1 | **103** | 16 |
+| **background** (missed) | 17 | 26 | 67 | 14 | – |
+
+![Confusion matrix v2, test set](images/v2_confusion_matrix.png)
+
+- 858 of 928 drones (92 %) are detected, 67 are missed.
+- Drones are almost never confused with other classes (2 birds, 1 airplane).
+- The main error is again **false detections on background**: 97 "drone"
+  predictions without an object (about 7.6 % of the test images, v1: about 5 %).
+  v2 learned very small drones, so small spots in the sky are more often taken
+  for drones. This is the main reason for motion detection and temporal
+  confirmation in the pipeline. False alarms per observation hour still have to
+  be measured with the real cameras.
 
 ### v1 vs v2 on the test video (full frame, no pipeline)
 
@@ -400,7 +437,7 @@ Tested on 31.12.2026: test events with and without an image were accepted
 - [x] Train v2 (v1 data + Anti-UAV) and compare with v1 on the test video
 - [x] Fixed 640×640 window and class per track (track voting)
 - [x] Pipeline as a script, sending events with images to the backend
-- [ ] Evaluate v2 on the test set (precision, recall, F1, confusion matrix)
+- [x] Evaluate v1 and v2 on the same test set (precision, recall, F1, confusion matrix)
 - [ ] Record own images with the MX Brio cameras (settings from Task 1)
 - [ ] Train v3 with own images
 - [ ] Run the pipeline on the Raspberry Pi 5 with the webcam
