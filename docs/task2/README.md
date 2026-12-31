@@ -284,7 +284,7 @@ contains no birds; own recordings of birds against the sky are planned for v3.
 | **helicopter** | 1 | 0 | 1 | **103** | 16 |
 | **background** (missed) | 17 | 26 | 67 | 14 | – |
 
-![Confusion matrix v2, test set](images/v2_confusion_matrix.png)
+![Confusion matrix v2, test set](images/v2_confusion_matrix.svg)
 
 - 858 of 928 drones (92 %) are detected, 67 are missed.
 - Drones are almost never confused with other classes (2 birds, 1 airplane).
