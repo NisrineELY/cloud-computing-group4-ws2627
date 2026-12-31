@@ -15,6 +15,9 @@ older than keep_events_days.
 If "stream" is enabled in config.json, the live images are also offered to other
 programs on this Pi (e.g. the drone detection, Task 2) as an MJPEG stream:
 http://<host>:<port>/<camera>, for example http://127.0.0.1:8090/mxbrio1
+If "metrics" is enabled in config.json, the camera values (fps, saved images,
+errors) are also written to a small text file for the Prometheus Node Exporter,
+so they can be shown in the monitoring dashboard (Task 4).
 A status line with the real frame rate is printed regularly. Stop with Ctrl+C.
 """
 import argparse
@@ -322,6 +325,51 @@ def start_stream(settings, workers):
         print(f"[stream] http://{host}:{port}/{name}", flush=True)
 
 
+class MetricsFile:
+    """Writes the camera values for the Node Exporter (textfile collector)."""
+
+    def __init__(self, settings):
+        metrics = settings.get("metrics", {})
+        self.path = metrics.get("file") if metrics.get("enabled", False) else None
+        self.failed = False
+
+    def write(self, cameras, running=True):
+        """cameras: list of (name, up, fps, saved, errors)"""
+        if not self.path:
+            return
+        lines = []
+
+        def metric(name, kind, text, values):
+            lines.append(f"# HELP sensor_node_{name} {text}")
+            lines.append(f"# TYPE sensor_node_{name} {kind}")
+            lines.extend(f"sensor_node_{name}{label} {value}" for label, value in values)
+
+        labels = [f'{{camera="{c[0]}"}}' for c in cameras]
+        metric("capture_running", "gauge", "1 if the capture program is running",
+               [("", int(running))])
+        metric("last_update_timestamp_seconds", "gauge", "Time of the last update",
+               [("", int(time.time()))])
+        metric("camera_up", "gauge", "1 if the camera delivers images",
+               [(l, int(c[1])) for l, c in zip(labels, cameras)])
+        metric("camera_fps", "gauge", "Images per second from the camera",
+               [(l, round(c[2], 1)) for l, c in zip(labels, cameras)])
+        metric("images_saved_total", "counter", "Saved images since the program start",
+               [(l, c[3]) for l, c in zip(labels, cameras)])
+        metric("camera_errors_total", "counter", "Camera errors since the program start",
+               [(l, c[4]) for l, c in zip(labels, cameras)])
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.path)  # the Node Exporter never sees half a file
+            self.failed = False
+        except OSError as exc:  # capture must go on without the metrics
+            if not self.failed:
+                print(f"[metrics] ERROR: {exc}", flush=True)
+            self.failed = True
+
+
 CAMERA_TYPES = {"usb": UsbCamera, "picamera": PiCamera}
 
 GB = 1e9  # 1 GB = 1,000,000,000 bytes
@@ -433,6 +481,7 @@ def main():
 
     Cleaner(settings).start()
     start_stream(settings, workers)
+    metrics = MetricsFile(settings)
 
     signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
     print("Capture running. Stop with Ctrl+C.", flush=True)
@@ -443,12 +492,14 @@ def main():
             stop_event.wait(settings.get("stats_interval_s", 10))
             now = time.monotonic()
             elapsed, last = now - last, now
-            parts = []
+            parts, values = [], []
             for w in workers:
                 frames, saved, errors = w.take_stats()
                 state = "" if w.is_alive() else " STOPPED"
                 parts.append(f"{w.cam_name}: {frames / elapsed:4.1f} fps, "
                              f"{saved} saved, {errors} err{state}")
+                values.append((w.cam_name, frames > 0, frames / elapsed, saved, errors))
+            metrics.write(values)
             print(f"{datetime.now():%H:%M:%S} | " + " | ".join(parts), flush=True)
     except KeyboardInterrupt:
         pass
@@ -456,6 +507,7 @@ def main():
     stop_event.set()
     for w in workers:
         w.join(timeout=5)
+    metrics.write([(w.cam_name, False, 0, w.saved, w.errors) for w in workers], running=False)
     print("Capture stopped.")
 
 
