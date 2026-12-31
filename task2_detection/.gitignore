@@ -1,0 +1,4 @@
+events_log.csv
+recordings/
+*.pt
+*.mp4

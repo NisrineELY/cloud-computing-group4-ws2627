@@ -5,10 +5,20 @@ Motion detection -> 640x640 window at native resolution -> YOLO (v2)
 
 The API key is read from the environment variable DRONE_API_KEY.
 It must never be written into this file or committed to Git.
+
+Examples:
+    python drone_pipeline.py                              # test video
+    python drone_pipeline.py --source 0 --camera-id cam1  # webcam
+    python drone_pipeline.py --source 0 --no-send         # webcam, no backend
+Stop a live run with Ctrl+C; the summary is printed anyway.
+Every event is also written to events_log.csv (for false alarms per hour).
 """
 
+import argparse
+import csv
 import os
 import sys
+import time
 import uuid
 from collections import Counter, deque
 from datetime import datetime, timezone
@@ -29,8 +39,9 @@ CONF = 0.25                      # YOLO confidence threshold
 WINDOW = 640                     # size of the window around a moving object
 MIN_AREA = 1500                  # ignore smaller motion regions (half-size frame)
 CONFIRM_LAST, CONFIRM_HITS = 5, 3        # 3 of the last 5 frames
-CLASS_WINDOW, CLASS_HITS = 15, 10        # class decided over the last 15 frames
+CLASS_WINDOW, CLASS_HITS = 15, 10        # 10 hits in the last 15 frames before an event
 COOLDOWN_S = 5                   # at most one event per 5 seconds
+LOG_PATH = "events_log.csv"      # local log of all events
 # --------------------------------------------------------------------------
 
 
@@ -89,6 +100,15 @@ def send_event(frame, obj_class, conf, bbox, tracking_id):
     }
     print(f"EVENT: {data['object_type']} conf={data['confidence']} bbox={bbox}")
 
+    new_file = not os.path.exists(LOG_PATH)
+    with open(LOG_PATH, "a", newline="") as f:
+        w = csv.writer(f)
+        if new_file:
+            w.writerow(["detected_at", "camera_id", "object_type", "confidence",
+                        "tracking_id", "bbox_x", "bbox_y", "bbox_w", "bbox_h"])
+        w.writerow([data["detected_at"], CAMERA_ID, obj_class, data["confidence"],
+                    tracking_id, *bbox])
+
     if not SEND_EVENTS:
         return
     headers = {"X-API-Key": os.environ["DRONE_API_KEY"]}
@@ -100,56 +120,103 @@ def send_event(frame, obj_class, conf, bbox, tracking_id):
         print(f"  -> backend not reachable: {e}")
 
 
-def main():
-    if SEND_EVENTS and "DRONE_API_KEY" not in os.environ:
-        sys.exit("Set the API key first: $env:DRONE_API_KEY = \"...\"")
+def parse_args():
+    p = argparse.ArgumentParser(description="Task 2 drone detection pipeline")
+    p.add_argument("--source", default=SOURCE,
+                   help="video file or camera index, e.g. 0 (default: %(default)s)")
+    p.add_argument("--camera-id", default=CAMERA_ID)
+    p.add_argument("--model", default=MODEL_PATH)
+    p.add_argument("--api-url", default=API_URL)
+    p.add_argument("--no-send", action="store_true", help="only print and log events")
+    p.add_argument("--width", type=int, default=1920, help="camera width (webcam only)")
+    p.add_argument("--height", type=int, default=1080, help="camera height (webcam only)")
+    p.add_argument("--fps", type=int, default=30, help="camera fps (webcam only)")
+    return p.parse_args()
 
-    model = YOLO(MODEL_PATH)
-    cap = cv2.VideoCapture(SOURCE)
+
+def open_source(args):
+    live = args.source.isdigit()
+    if live:
+        cap = cv2.VideoCapture(int(args.source))
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # needed for 1080p over USB 2.0
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+        cap.set(cv2.CAP_PROP_FPS, args.fps)
+    else:
+        cap = cv2.VideoCapture(args.source)
     if not cap.isOpened():
-        sys.exit(f"Cannot open {SOURCE}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        sys.exit(f"Cannot open {args.source}")
+    return cap, live
+
+
+def main():
+    global CAMERA_ID, API_URL, SEND_EVENTS
+    args = parse_args()
+    CAMERA_ID, API_URL = args.camera_id, args.api_url
+    SEND_EVENTS = not args.no_send
+    if SEND_EVENTS and "DRONE_API_KEY" not in os.environ:
+        sys.exit("Set the API key first (or use --no-send).")
+
+    model = YOLO(args.model)
+    cap, live = open_source(args)
+    video_fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    print(f"Source: {args.source} ({w}x{h}), camera_id={CAMERA_ID}, send={SEND_EVENTS}")
 
     backsub = cv2.createBackgroundSubtractorMOG2(history=100, varThreshold=40)
     history = deque(maxlen=CLASS_WINDOW)
-    cooldown_until = -1
+    next_event_at = 0.0          # seconds (wall clock for live, video time for files)
     tracking_id = None
     frame_nr = events = 0
     stats = Counter()
-    track_votes = Counter()
+    track_votes = Counter()      # class votes since the object appeared
+    t_start = time.time()
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frame_nr += 1
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame_nr += 1
+            now = time.time() - t_start if live else frame_nr / video_fps
 
-        found = detect(model, frame, find_motion_boxes(frame, backsub))
-        history.append(found)
-
-        recent = [h for h in list(history)[-CONFIRM_LAST:] if h]
-        all_hits = [h for h in history if h]
-
-        if len(recent) >= CONFIRM_HITS:
+            found = detect(model, frame, find_motion_boxes(frame, backsub))
+            history.append(found)
             if found:
                 track_votes[found[0]] += 1
-            top_class = track_votes.most_common(1)[0][0]
-            stats[top_class] += 1
-            if tracking_id is None:
-                tracking_id = f"wiam-{uuid.uuid4().hex[:8]}"
-            if len(all_hits) >= CLASS_HITS and frame_nr > cooldown_until:
-                best = max((h for h in all_hits if h[0] == top_class), key=lambda h: h[1])
-                send_event(frame, top_class, best[1], best[2], tracking_id)
-                events += 1
-                cooldown_until = frame_nr + int(COOLDOWN_S * fps)
-        elif not all_hits:
-            tracking_id = None
-            track_votes = Counter()  # object gone -> next one gets a new track
 
-    cap.release()
-    print(f"\nFrames: {frame_nr}")
+            recent = [x for x in list(history)[-CONFIRM_LAST:] if x]
+            all_hits = [x for x in history if x]
+
+            if len(recent) >= CONFIRM_HITS and track_votes:
+                top_class = track_votes.most_common(1)[0][0]
+                stats[top_class] += 1
+                if tracking_id is None:
+                    tracking_id = f"wiam-{uuid.uuid4().hex[:8]}"
+                if len(all_hits) >= CLASS_HITS and now >= next_event_at:
+                    candidates = [x for x in all_hits if x[0] == top_class] or all_hits
+                    best = max(candidates, key=lambda x: x[1])
+                    send_event(frame, top_class, best[1], best[2], tracking_id)
+                    events += 1
+                    next_event_at = now + COOLDOWN_S
+            elif not all_hits:
+                tracking_id = None   # object gone -> next one gets a new track
+                track_votes = Counter()
+
+            if live and frame_nr % 100 == 0:
+                print(f"[{frame_nr} frames, {frame_nr / (time.time() - t_start):.1f} FPS, "
+                      f"{events} events]")
+    except KeyboardInterrupt:
+        print("\nStopped by user.")
+    finally:
+        cap.release()
+
+    elapsed = time.time() - t_start
+    print(f"\nFrames: {frame_nr} in {elapsed:.0f} s ({frame_nr / max(elapsed, 1e-6):.1f} FPS)")
     print(f"Confirmed frames by class: {dict(stats)}")
-    print(f"Events sent: {events}")
+    print(f"Events: {events} (logged to {LOG_PATH})")
+    if live and elapsed > 0:
+        print(f"Events per hour: {events / (elapsed / 3600):.1f}")
 
 
 if __name__ == "__main__":
